@@ -1,0 +1,14 @@
+{
+  "name": "sedana-wss",
+  "version": "1.0.0",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "node src/server.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "pino": "^9.5.0",
+    "ws": "^8.18.0"
+  }
+}
