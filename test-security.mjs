@@ -26,8 +26,8 @@ function makeToken(channel) {
   return `${channel}.${expires}.${hmac(`${channel}|${expires}`, SECRET)}`;
 }
 
-function makePublishSignature(channel, event, timestamp) {
-  return hmac(`${channel}|${event}|${timestamp}`, PUBLISH_SECRET);
+function makePublishSignature(channel, event, timestamp, data) {
+  return hmac(`${channel}|${event}|${timestamp}|${JSON.stringify(data ?? {})}`, PUBLISH_SECRET);
 }
 
 function request(method, path, headers = {}, body) {
@@ -116,9 +116,17 @@ async function run() {
     const pubOk = await request('POST', '/publish', {
       'Content-Type': 'application/json',
       'X-Sedana-Wss-Timestamp': String(now),
-      'X-Sedana-Wss-Signature': makePublishSignature(channel, 'test', now),
+      'X-Sedana-Wss-Signature': makePublishSignature(channel, 'test', now, {}),
     }, JSON.stringify({ channel, event: 'test', data: {} }));
     check('/publish with valid HMAC returns 200', pubOk.status === 200);
+
+    // H8 — replay: the exact same signed request must be refused on retry.
+    const pubReplay = await request('POST', '/publish', {
+      'Content-Type': 'application/json',
+      'X-Sedana-Wss-Timestamp': String(now),
+      'X-Sedana-Wss-Signature': makePublishSignature(channel, 'test', now, {}),
+    }, JSON.stringify({ channel, event: 'test', data: {} }));
+    check('/publish replay with same signature is rejected', pubReplay.status === 401);
 
     // WebSocket: wrong origin
     const wsWrongOrigin = await wsConnect(`/ws?token=${encodeURIComponent(token)}`, 'http://evil.local');

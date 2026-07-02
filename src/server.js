@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import net from 'node:net';
 import http from 'node:http';
 import express from 'express';
 import helmet from 'helmet';
@@ -30,9 +31,64 @@ const publishAllowedIPs = new Set(
 const channels = new Map();
 const upgradeAttempts = new Map();
 
+// ─── /publish anti-replay cache (H8) ───────────────────────────────────
+// A captured valid /publish request is replayable within the clock-skew
+// window because the signature is deterministic. The signature already binds
+// channel|event|timestamp|data, so an identical signature == a literal replay
+// (same payload at the same ms). We refuse the second occurrence and keep the
+// entry for the full skew window + buffer so a late retransmit is also caught.
+const publishSeen = new Map(); // signature -> expiresAt (ms)
+
+// ─── Trusted-proxy model ───────────────────────────────────────────────
+// Forwarded headers (CF-Connecting-IP, X-Forwarded-For) are only trustworthy
+// when the immediate TCP peer is one of our own proxies (cloudflared on a
+// docker private network, or loopback). A public-internet peer is NOT trusted:
+// its forwarded headers are client-controlled and spoofable, so we use the
+// peer address directly. This prevents the rate-limit / IP-allowlist bypass
+// where an attacker sets CF-Connecting-IP / X-Forwarded-For to rotate keys.
+const trustedProxies = new net.BlockList();
+trustedProxies.addSubnet('127.0.0.0', 8, 'IPv4');      // loopback
+trustedProxies.addSubnet('10.0.0.0', 8, 'IPv4');       // private (RFC1918)
+trustedProxies.addSubnet('172.16.0.0', 12, 'IPv4');    // private (RFC1918)
+trustedProxies.addSubnet('192.168.0.0', 16, 'IPv4');   // private (RFC1918)
+trustedProxies.addSubnet('169.254.0.0', 16, 'IPv4');   // link-local
+trustedProxies.addSubnet('::1', 128, 'IPv6');          // loopback
+trustedProxies.addSubnet('fc00::', 7, 'IPv6');          // private (ULA)
+trustedProxies.addSubnet('fe80::', 10, 'IPv6');         // link-local
+// Optional extra trusted proxy CIDRs/IPs (e.g. a public reverse-proxy egress
+// not on a private network): SEDANA_WSS_TRUSTED_PROXIES=1.2.3.0/24,5.6.7.8
+for (const entry of (process.env.SEDANA_WSS_TRUSTED_PROXIES || '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean)) {
+  const slash = entry.indexOf('/');
+  if (slash !== -1) {
+    const addr = entry.slice(0, slash);
+    const fam = net.isIP(addr) === 6 ? 'IPv6' : 'IPv4';
+    if (net.isIP(addr)) trustedProxies.addSubnet(addr, Number(entry.slice(slash + 1)), fam);
+  } else if (net.isIP(entry)) {
+    trustedProxies.addAddress(entry, net.isIP(entry) === 6 ? 'IPv6' : 'IPv4');
+  }
+}
+
+function normalizeIP(ip) {
+  if (!ip) return '';
+  // Strip IPv4-mapped IPv6 prefix so private IPv4 subnets match.
+  return String(ip).replace(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i, '$1');
+}
+
+function isTrustedProxy(ip) {
+  if (!ip) return false;
+  const fam = net.isIP(ip);
+  if (fam === 4) return trustedProxies.check(ip, 'IPv4');
+  if (fam === 6) return trustedProxies.check(ip, 'IPv6');
+  return false;
+}
+
 const MAX_CLIENTS_PER_CHANNEL = 5;
 const HEARTBEAT_INTERVAL_MS = 30000;
 const PUBLISH_CLOCK_SKEW_MS = 60000;
+const PUBLISH_REPLAY_TTL_MS = PUBLISH_CLOCK_SKEW_MS + 5000;
 const UPGRADE_RATE_LIMIT_WINDOW_MS = 60000;
 const UPGRADE_RATE_LIMIT_MAX = 30;
 
@@ -61,7 +117,12 @@ function verifyToken(token) {
   if (parts.length !== 3) return null;
 
   const [channel, expires, signature] = parts;
-  if (!channel || !expires || Number(expires) < Math.floor(Date.now() / 1000)) {
+  if (!channel || !expires) return null;
+
+  // B5 — strict expiry. Number('abc') is NaN, and NaN < anything is false, so a
+  // malformed expiry used to bypass the check. Reject non-finite values.
+  const exp = Number(expires);
+  if (!Number.isFinite(exp) || exp < Math.floor(Date.now() / 1000)) {
     return null;
   }
 
@@ -72,25 +133,49 @@ function verifyToken(token) {
 }
 
 function getClientIP(req) {
-  const cf = req.headers['cf-connecting-ip'];
-  if (cf) {
-    return String(cf).trim();
+  const peer = normalizeIP(req.socket.remoteAddress || '');
+
+  // Only honor forwarded headers when the immediate peer is one of our own
+  // proxies. Cloudflare overwrites CF-Connecting-IP with the real client, and
+  // the closest trusted proxy appends the real client as the last XFF entry.
+  if (isTrustedProxy(peer)) {
+    const cf = req.headers['cf-connecting-ip'];
+    if (cf) {
+      const ip = String(cf).split(',')[0].trim();
+      if (net.isIP(ip)) return ip;
+    }
+    const forwarded = req.headers['x-forwarded-for'];
+    if (forwarded) {
+      const ips = forwarded.split(',').map((s) => s.trim()).filter(Boolean);
+      const last = ips[ips.length - 1];
+      if (last && net.isIP(last)) return last;
+    }
   }
-  const forwarded = req.headers['x-forwarded-for'];
-  if (forwarded) {
-    const ips = forwarded.split(',').map((s) => s.trim()).filter(Boolean);
-    return ips[ips.length - 1] || req.socket.remoteAddress;
-  }
-  return req.socket.remoteAddress;
+
+  // Direct (non-proxied) access: use the actual connection peer and ignore
+  // client-supplied forwarded headers, which would be spoofable.
+  return peer || 'unknown';
 }
+
+// H9 — origin allowlist fails CLOSED by default. A missing allowlist must not
+// mean "accept any origin" in production. Set SEDANA_WSS_ORIGIN_FAIL_OPEN=1 to
+// opt back into the old dev-only behavior (e.g. local testing without origins).
+const ORIGIN_FAIL_OPEN = process.env.SEDANA_WSS_ORIGIN_FAIL_OPEN === '1';
 
 function isOriginAllowed(req) {
   if (allowedOrigins.size === 0) {
+    if (ORIGIN_FAIL_OPEN) {
+      if (!warnedMissingOriginAllowlist) {
+        logger.warn('SEDANA_WSS_ALLOWED_ORIGINS is not configured; failing open (dev only)');
+        warnedMissingOriginAllowlist = true;
+      }
+      return true;
+    }
     if (!warnedMissingOriginAllowlist) {
-      logger.warn('SEDANA_WSS_ALLOWED_ORIGINS is not configured; allowing any origin');
+      logger.warn('SEDANA_WSS_ALLOWED_ORIGINS is not configured; rejecting all upgrades (fail-closed)');
       warnedMissingOriginAllowlist = true;
     }
-    return true;
+    return false;
   }
   const origin = req.headers.origin;
   if (!origin) return false;
@@ -156,10 +241,32 @@ function requirePublishAuth(req, res, next) {
       return res.status(401).json({ ok: false, error: 'invalid_timestamp' });
     }
 
-    const expected = hmac(`${channel}|${event}|${timestamp}`, publishSecret);
+    // The `data` field is the actual broadcast payload — it MUST be covered by
+    // the signature. Signing only channel|event|timestamp would let an attacker
+    // who captures one valid request tamper with `data` and replay it within
+    // the skew window. Canonical JSON here must match the publisher's encoder.
+    let dataJson;
+    try {
+      dataJson = JSON.stringify(req.body?.data ?? {});
+    } catch {
+      return res.status(400).json({ ok: false, error: 'invalid_data' });
+    }
+
+    const expected = hmac(`${channel}|${event}|${timestamp}|${dataJson}`, publishSecret);
     if (!safeEqual(signature, expected)) {
       return res.status(401).json({ ok: false, error: 'invalid_signature' });
     }
+
+    // H8 — anti-replay. An identical signature means the exact same payload at
+    // the exact same millisecond, i.e. a captured request being replayed within
+    // the skew window. Refuse the duplicate and keep the entry for the full TTL.
+    const nowMs = Date.now();
+    const seen = publishSeen.get(signature);
+    if (seen && seen > nowMs) {
+      logger.warn({ channel, event }, 'publish rejected: replay detected');
+      return res.status(401).json({ ok: false, error: 'replay_detected' });
+    }
+    publishSeen.set(signature, nowMs + PUBLISH_REPLAY_TTL_MS);
 
     return next();
   }
@@ -238,12 +345,17 @@ const heartbeatInterval = setInterval(() => {
   }
 }, HEARTBEAT_INTERVAL_MS);
 
-// Cleanup expired upgrade-rate-limit entries every 5 minutes.
+// Cleanup expired upgrade-rate-limit + publish-replay entries every 5 minutes.
 const cleanupInterval = setInterval(() => {
   const now = Date.now();
   for (const [ip, entry] of upgradeAttempts) {
     if (entry.resetAt < now) {
       upgradeAttempts.delete(ip);
+    }
+  }
+  for (const [sig, expiresAt] of publishSeen) {
+    if (expiresAt <= now) {
+      publishSeen.delete(sig);
     }
   }
 }, 300000);
@@ -255,7 +367,7 @@ app.get('/health', (_req, res) => {
 app.post('/publish', publishRateLimiter, requirePublishAuth, (req, res) => {
   const channel = String(req.body?.channel || '');
   const event = String(req.body?.event || 'message');
-  const data = req.body?.data || {};
+  const data = req.body?.data ?? {};
 
   if (!channel || !/^sedana:[a-z0-9:_-]+$/i.test(channel)) {
     return res.status(400).json({ ok: false, error: 'invalid_channel' });
